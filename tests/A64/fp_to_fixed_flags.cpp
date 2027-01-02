@@ -72,6 +72,68 @@ TEST_CASE("A64: unsigned word FP conversions preserve FPSR flags", "[a64][fp]") 
     }
 }
 
+TEST_CASE("A64: signed single-to-word conversion isolated IOC", "[a64][fp]") {
+    struct Pattern {
+        std::uint32_t unscaled;
+        std::uint32_t scaled;
+        bool invalid;
+    };
+    constexpr std::array patterns{
+        Pattern{0x4effffff, 0x4d7fffff, false}, // Largest FP32 below +2^31 after scaling.
+        Pattern{0x4f000000, 0x4d800000, true},  // +2^31.
+        Pattern{0x7f800000, 0x7f800000, true},  // +infinity.
+        Pattern{0xcf000000, 0xcd800000, false}, // -2^31 is valid.
+        Pattern{0xcf000001, 0xcd800001, true},  // Negative overflow.
+        Pattern{0xff800000, 0xff800000, true},  // -infinity.
+        Pattern{0x7fc00001, 0x7fc00001, true},  // Quiet NaN.
+        Pattern{0xffc00001, 0xffc00001, true},  // Negative quiet NaN.
+        Pattern{0x7f800001, 0x7f800001, true},  // Signaling NaN.
+        Pattern{0xff800001, 0xff800001, true},  // Negative signaling NaN.
+        Pattern{0x80000000, 0x80000000, false}, // Negative zero.
+        Pattern{0x00000001, 0x00000001, false}, // Positive subnormal.
+        Pattern{0x3fe00000, 0x3e000000, false}, // Inexact +1.75 / +0.125.
+    };
+    for (const bool scaled : {false, true}) {
+        for (const bool scalar_destination : {false, true}) {
+            A64TestEnv env;
+            A64::UserConfig config{};
+            config.callbacks = &env;
+            const auto instruction = scaled ? (scalar_destination ? 0x5f3dfc20U : 0x1e18f420U) :
+                                              (scalar_destination ? 0x5ea1b820U : 0x1e380020U);
+            env.code_mem = {instruction, 0x14000001}; // fcvtzs {w0/s0}, s1[, #3]; b +4
+            A64::Jit jit{config};
+            for (std::uint32_t mode = 0; mode < 16; ++mode) {
+                const auto fpcr = ((mode % 4) << 22) | (((mode / 4) % 2) << 24) | (((mode / 8) % 2) << 25);
+                for (const auto& pattern : patterns) {
+                    const auto input = scaled ? pattern.scaled : pattern.unscaled;
+                    FP::FPSR expected_fpsr{};
+                    const auto expected = FP::FPToFixed<std::uint32_t>(32, input, scaled ? 3 : 0, false,
+                        FP::FPCR{fpcr}, FP::RoundingMode::TowardsZero, expected_fpsr);
+                    jit.SetVector(0, {0xfeedfacecafebabeULL, 0x123456789abcdef0ULL});
+                    jit.SetVector(1, {input, 0xdeadbeefdeadbeefULL});
+                    jit.SetRegister(0, 0xfeedfacecafebabeULL);
+                    jit.SetPC(0);
+                    jit.SetFpcr(fpcr);
+                    jit.SetFpsr(0);
+                    env.ticks_left = 2;
+                    jit.Run();
+                    INFO("scaled=" << scaled << " scalar=" << scalar_destination << " fpcr=" << fpcr
+                         << " input=" << input);
+                    REQUIRE((expected_fpsr.Value() & 1) == static_cast<std::uint32_t>(pattern.invalid));
+                    REQUIRE((jit.GetFpsr() & 1) == static_cast<std::uint32_t>(pattern.invalid));
+                    if (scalar_destination) {
+                        REQUIRE(jit.GetVector(0)[0] == expected);
+                    } else {
+                        REQUIRE(jit.GetRegister(0) == expected);
+                    }
+                    REQUIRE(jit.GetPC() == 8);
+                    REQUIRE(env.ticks_left == 0);
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("A64: unsigned word conversion linked loop benchmark", "[a64][fp][.benchmark]") {
     A64TestEnv env;
     A64::UserConfig config{};
