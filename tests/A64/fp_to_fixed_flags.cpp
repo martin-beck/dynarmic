@@ -74,40 +74,45 @@ TEST_CASE("A64: unsigned word FP conversions preserve FPSR flags", "[a64][fp]") 
 
 TEST_CASE("A64: signed single-to-word conversion isolated IOC", "[a64][fp]") {
     struct Pattern {
-        std::uint32_t unscaled;
-        std::uint32_t scaled;
+        const char* name;
+        std::uint32_t bits;
         bool invalid;
     };
-    constexpr std::array patterns{
-        Pattern{0x4effffff, 0x4d7fffff, false}, // Largest FP32 below +2^31 after scaling.
-        Pattern{0x4f000000, 0x4d800000, true},  // +2^31.
-        Pattern{0x7f800000, 0x7f800000, true},  // +infinity.
-        Pattern{0xcf000000, 0xcd800000, false}, // -2^31 is valid.
-        Pattern{0xcf000001, 0xcd800001, true},  // Negative overflow.
-        Pattern{0xff800000, 0xff800000, true},  // -infinity.
-        Pattern{0x7fc00001, 0x7fc00001, true},  // Quiet NaN.
-        Pattern{0xffc00001, 0xffc00001, true},  // Negative quiet NaN.
-        Pattern{0x7f800001, 0x7f800001, true},  // Signaling NaN.
-        Pattern{0xff800001, 0xff800001, true},  // Negative signaling NaN.
-        Pattern{0x80000000, 0x80000000, false}, // Negative zero.
-        Pattern{0x00000001, 0x00000001, false}, // Positive subnormal.
-        Pattern{0x3fe00000, 0x3e000000, false}, // Inexact +1.75 / +0.125.
-    };
-    for (const bool scaled : {false, true}) {
+    constexpr std::array scales{0U, 1U, 2U, 3U, 7U, 16U, 24U, 31U, 32U};
+    for (const auto fbits : scales) {
+        const std::uint32_t limit = (158U - fbits) << 23; // FP32 encoding of 2^(31 - fbits).
+        const std::array patterns{
+            Pattern{"below positive limit", limit - 1, false},
+            Pattern{"positive limit", limit, true},
+            Pattern{"above positive limit", limit + 1, true},
+            Pattern{"above negative limit", (limit | 0x80000000U) - 1, false},
+            Pattern{"negative limit", limit | 0x80000000U, false},
+            Pattern{"below negative limit", (limit | 0x80000000U) + 1, true},
+            Pattern{"positive infinity", 0x7f800000, true},
+            Pattern{"negative infinity", 0xff800000, true},
+            Pattern{"quiet NaN", 0x7fc00001, true},
+            Pattern{"negative quiet NaN", 0xffc00001, true},
+            Pattern{"signaling NaN", 0x7f800001, true},
+            Pattern{"negative signaling NaN", 0xff800001, true},
+            Pattern{"negative zero", 0x80000000, false},
+            Pattern{"positive subnormal", 0x00000001, false},
+            Pattern{"inexact positive", ((127U - fbits) << 23) | 0x00600000U, false}, // 1.75 / 2^fbits.
+        };
         for (const bool scalar_destination : {false, true}) {
             A64TestEnv env;
             A64::UserConfig config{};
             config.callbacks = &env;
-            const auto instruction = scaled ? (scalar_destination ? 0x5f3dfc20U : 0x1e18f420U) :
-                                              (scalar_destination ? 0x5ea1b820U : 0x1e380020U);
-            env.code_mem = {instruction, 0x14000001}; // fcvtzs {w0/s0}, s1[, #3]; b +4
+            const auto scale_field = 64U - fbits;
+            const auto instruction = fbits == 0 ? (scalar_destination ? 0x5ea1b820U : 0x1e380020U) :
+                scalar_destination ? (0x5f00fc20U | scale_field << 16) : (0x1e180020U | scale_field << 10);
+            env.code_mem = {instruction, 0x14000001}; // fcvtzs {w0/s0}, s1[, #fbits]; b +4
             A64::Jit jit{config};
             for (std::uint32_t mode = 0; mode < 16; ++mode) {
                 const auto fpcr = ((mode % 4) << 22) | (((mode / 4) % 2) << 24) | (((mode / 8) % 2) << 25);
                 for (const auto& pattern : patterns) {
-                    const auto input = scaled ? pattern.scaled : pattern.unscaled;
+                    const auto input = pattern.bits;
                     FP::FPSR expected_fpsr{};
-                    const auto expected = FP::FPToFixed<std::uint32_t>(32, input, scaled ? 3 : 0, false,
+                    const auto expected = FP::FPToFixed<std::uint32_t>(32, input, fbits, false,
                         FP::FPCR{fpcr}, FP::RoundingMode::TowardsZero, expected_fpsr);
                     jit.SetVector(0, {0xfeedfacecafebabeULL, 0x123456789abcdef0ULL});
                     jit.SetVector(1, {input, 0xdeadbeefdeadbeefULL});
@@ -117,10 +122,10 @@ TEST_CASE("A64: signed single-to-word conversion isolated IOC", "[a64][fp]") {
                     jit.SetFpsr(0);
                     env.ticks_left = 2;
                     jit.Run();
-                    INFO("scaled=" << scaled << " scalar=" << scalar_destination << " fpcr=" << fpcr
-                         << " input=" << input);
+                    INFO("fbits=" << fbits << " scalar=" << scalar_destination << " fpcr=" << fpcr
+                         << " pattern=" << pattern.name << " input=" << input);
                     REQUIRE((expected_fpsr.Value() & 1) == static_cast<std::uint32_t>(pattern.invalid));
-                    REQUIRE((jit.GetFpsr() & 1) == static_cast<std::uint32_t>(pattern.invalid));
+                    REQUIRE((jit.GetFpsr() & 1) == (expected_fpsr.Value() & 1));
                     if (scalar_destination) {
                         REQUIRE(jit.GetVector(0)[0] == expected);
                     } else {

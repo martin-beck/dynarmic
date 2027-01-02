@@ -1709,7 +1709,7 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     const Xbyak::Xmm scratch = ctx.reg_alloc.ScratchXmm();
 
                     if constexpr (fsize == 32) {
-                        if (truncating && (fbits == 0 || fbits == 3)) {
+                        if (truncating) {
                             Xbyak::Label invalid, continue_conversion;
                             code.movq(result, src);
                             code.and_(result, code.Const(qword, f64_non_sign_mask));
